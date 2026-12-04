@@ -93,6 +93,23 @@
     <button class="chip ghost" id="toggle-internal" aria-pressed="false">rotas internas</button>
     <button class="chip ghost" id="toggle-hover" aria-pressed="false" title="escurecer o resto do mapa ao passar o mouse — clicar num quadro fixa o realce nele">realce</button>
   </div>
+  <div id="graph-filters">
+    <div class="pop-title">mostrar</div>
+    <div class="chips" id="graph-kinds"></div>
+    <div class="pop-title">cor</div>
+    <div class="chips" id="graph-color">
+      <button class="chip ghost" data-color="kind" aria-pressed="true">por tipo</button>
+      <button class="chip ghost" data-color="group" aria-pressed="false">por pasta</button>
+    </div>
+    <div class="pop-title" title="só o que está a até N ligações do ponto escolhido">proximidade</div>
+    <div class="chips" id="graph-depth">
+      <button class="chip ghost" data-depth="0" aria-pressed="true">tudo</button>
+      <button class="chip ghost" data-depth="1" aria-pressed="false">1 ligação</button>
+      <button class="chip ghost" data-depth="2" aria-pressed="false">2</button>
+      <button class="chip ghost" data-depth="3" aria-pressed="false">3</button>
+    </div>
+    <div id="graph-groups"></div>
+  </div>
 </div>
 
 <div id="tools" role="toolbar" aria-label="ferramentas de desenho">

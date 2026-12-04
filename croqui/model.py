@@ -59,7 +59,7 @@ def image_names(layout: dict) -> list[str]:
 
 
 # Node kinds, ordered — the viewer lays them out as columns in this order.
-KIND_ORDER = ("entry", "route", "module", "service", "agent", "tool", "repo", "table", "external")
+KIND_ORDER = ("entry", "route", "module", "service", "agent", "tool", "repo", "table", "external", "doc", "label")
 
 # Edge kinds.
 CALLS = "calls"
@@ -124,8 +124,9 @@ class Graph:
             del self._edges[key]
         return len(dangling)
 
-    def drop_isolated_nodes(self, keep_kinds: tuple[str, ...] = ("route", "entry")) -> int:
-        """Remove nodes with no edges, except routes (``/health`` is still API surface) and entries."""
+    def drop_isolated_nodes(self, keep_kinds: tuple[str, ...] = ("route", "entry", "doc", "label")) -> int:
+        """Remove nodes with no edges, except routes (``/health`` is still API surface), entries,
+        and documents and labels (a decision nobody cites is still a decision)."""
         linked: set[str] = set()
         for edge in self._edges.values():
             linked.add(edge["from"])
