@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ._common import iter_files
 from .django_py import DjangoScanner
+from .docs_md import DocsScanner
 from .express_js import ExpressScanner
 from .fastapi_py import FastApiScanner
 from .flask_py import FlaskScanner
@@ -14,6 +15,8 @@ from .spring_java import SpringScanner
 from .structure import StructureScanner
 
 FALLBACK_STACK = "code/structure"
+# Not an API stack either: chosen when markdown outnumbers code (see `croqui scan`).
+DOCS_STACK = "docs/markdown"
 
 ADAPTERS = {
     "python/fastapi": FastApiScanner,
@@ -24,6 +27,7 @@ ADAPTERS = {
     "java/spring": SpringScanner,
     # Not an API stack: detect_stacks never picks it, the CLI falls back to it.
     FALLBACK_STACK: StructureScanner,
+    DOCS_STACK: DocsScanner,
 }
 
 
@@ -49,7 +53,7 @@ def detect_stacks(root: Path) -> list[str]:
     """
     found = ["python/fastapi"] if _is_fastapi(root) else []
     for stack, adapter in ADAPTERS.items():
-        if stack not in (FALLBACK_STACK, "python/fastapi") and adapter.detect(root):
+        if stack not in (FALLBACK_STACK, DOCS_STACK, "python/fastapi") and adapter.detect(root):
             found.append(stack)
     return found
 
@@ -60,4 +64,4 @@ def detect_stack(root: Path) -> str | None:
     return stacks[0] if stacks else None
 
 
-__all__ = ["ADAPTERS", "FALLBACK_STACK", "detect_stack", "detect_stacks"]
+__all__ = ["ADAPTERS", "DOCS_STACK", "FALLBACK_STACK", "detect_stack", "detect_stacks"]

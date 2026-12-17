@@ -30,6 +30,8 @@ KIND_LABEL = {
     "repo": "repositório",
     "table": "tabela",
     "external": "externo",
+    "doc": "documento",
+    "label": "rótulo",
 }
 OP_WORD = {"read": "lê", "write": "grava", "calls": "chama", "send": "envia"}
 
@@ -188,6 +190,43 @@ def build(root: Path, graph: dict, *, full: bool = False) -> dict:
             listed.append(entry)
         return listed
 
+    documents = []
+    labels = []
+    for node in nodes.values():
+        meta = node.get("meta") or {}
+        if node["kind"] == "doc":
+            documents.append({
+                "id": node["id"],
+                "path": meta.get("path"),
+                "title": node["label"],
+                "folder": node.get("group"),
+                "summary": _clip(meta.get("summary"), SUMMARY_CHARS) or None,
+                "lines": meta.get("lines"),
+                "sections": meta.get("sections") or [],
+                "cites": sorted(nodes[e["to"]]["label"] for e in out.get(node["id"]) or []
+                                if e.get("kind") == "cita" and e["to"] in nodes),
+                "links": sorted((nodes[e["to"]].get("meta") or {}).get("path") or e["to"]
+                                for e in out.get(node["id"]) or [] if e.get("kind") == "link" and e["to"] in nodes),
+            })
+        elif node["kind"] == "label":
+            labels.append({
+                "id": node["id"],
+                "label": node["label"],
+                "series": node.get("group"),
+                "summary": _clip(meta.get("summary"), SUMMARY_CHARS) or None,
+                "date": meta.get("date"),
+                "who": meta.get("who"),
+                "source": meta.get("source"),
+                "section": meta.get("section"),
+                "superseded_by": meta.get("superseded_by") or [],
+                "partly_replaced_by": meta.get("partly_replaced_by") or [],
+                "cited_by": sorted({nodes[e["from"]]["label"] for e in into.get(node["id"]) or []
+                                    if e.get("kind") == "cita" and e["from"] in nodes}),
+            })
+    # Root files first, then folder by folder: the order the digest groups them in.
+    documents.sort(key=lambda d: ("/" in (d.get("path") or ""), d.get("path") or ""))
+    labels.sort(key=lambda lb: (lb.get("series") or "", _number(lb["label"])))
+
     return {
         "croqui_context": 1,
         "project": graph.get("project") or {},
@@ -199,11 +238,22 @@ def build(root: Path, graph: dict, *, full: bool = False) -> dict:
         "repositories": _plain("repo"),
         "tables": tables,
         "external": _plain("external"),
+        # A documentation repository's own map: its documents and the labels they cite.
+        "documents": documents,
+        "labels": labels,
         "docs": {"prd": _docs("prd"), "uml": _docs("uml")},
         # DER, pipelines and agents, as `croqui scan` found them (the modelagem tab).
         "modeling": graph.get("modeling") or {},
         "writing": writing_guide(root),
     }
+
+
+def _number(label: str) -> int:
+    """``D-118`` -> 118, so labels sort the way the log numbers them."""
+    try:
+        return int(label.rsplit("-", 1)[1])
+    except (IndexError, ValueError):
+        return 0
 
 
 def _rel_dir(path: Path, root: Path) -> str:
@@ -259,15 +309,55 @@ def render(ctx: dict, *, full: bool = False) -> str:
         f"{stats.get(kind, 0)} {word}"
         for kind, word in (("entry", "entradas"), ("route", "endpoints"),
                            ("module", "módulos"), ("service", "serviços"),
-                           ("repo", "repositórios"), ("table", "tabelas"))
+                           ("repo", "repositórios"), ("table", "tabelas"),
+                           ("doc", "documentos"), ("label", "rótulos"))
         if stats.get(kind)
     )
     add(f"{counted or 'mapa vazio'} · stack `{project.get('stack', '?')}`")
     add("")
-    add("Este é o mapa que o croqui extraiu do código: quem chama quem, e qual endpoint")
-    add("toca qual tabela. É derivado do código, não escrito à mão — quando ele e a")
-    add("prosa discordarem, a prosa está velha ou o código está errado.")
+    if ctx.get("documents"):
+        add("Este é o mapa que o croqui extraiu dos documentos: qual documento aponta para")
+        add("qual, e onde cada rótulo (`D-12`, `ADR-3`) é definido e citado. Um rótulo")
+        add("substituído não vale mais: leia o que o substitui. Para tudo sobre um rótulo")
+        add("ou documento, `croqui context --node <rótulo ou caminho>`.")
+    else:
+        add("Este é o mapa que o croqui extraiu do código: quem chama quem, e qual endpoint")
+        add("toca qual tabela. É derivado do código, não escrito à mão — quando ele e a")
+        add("prosa discordarem, a prosa está velha ou o código está errado.")
     add("")
+
+    if ctx.get("documents"):
+        add("## documentos do repositório")
+        folder = object()
+        for doc in ctx["documents"]:
+            if doc.get("folder") != folder:
+                folder = doc.get("folder")
+                add("")
+                add(f"### {folder}")
+            size = f" ({doc['lines']} linhas)" if doc.get("lines") else ""
+            add(f"- `{doc['path']}` — {doc['title']}{size}")
+        add("")
+
+    if ctx.get("labels"):
+        add("## rótulos")
+        series = object()
+        for label in ctx["labels"]:
+            if label.get("series") != series:
+                series = label.get("series")
+                add("")
+                add(f"### {series}")
+            when = " · ".join(x for x in (label.get("date"), label.get("who")) if x)
+            head = f"- **{label['label']}**" + (f" ({when})" if when else "")
+            if label.get("summary"):
+                head += f" — {label['summary']}"
+            if label.get("superseded_by"):
+                head += f" — **substituído por {', '.join(label['superseded_by'])}**"
+            elif label.get("partly_replaced_by"):
+                head += f" — em parte por {', '.join(label['partly_replaced_by'])}"
+            if label.get("cited_by"):
+                head += f" · citado em {len(label['cited_by'])}"
+            add(head)
+        add("")
 
     if ctx.get("entries"):
         add("## entradas")
@@ -352,6 +442,10 @@ def render(ctx: dict, *, full: bool = False) -> str:
                     add("")
         add("")
 
+    if ctx.get("documents"):
+        # A documentation repository is written by its own rules, not into croqui's prd/ and uml/.
+        return "\n".join(lines)
+
     guide = ctx.get("writing") or {}
     add("## como escrever aqui")
     add("")
@@ -377,8 +471,18 @@ def render_node(ctx_graph: dict, root: Path, node_id: str) -> str | None:
     out, into = _adjacency(ctx_graph)
     meta = node.get("meta") or {}
     lines = [f"# {node['label']}", f"{KIND_LABEL.get(node['kind'], node['kind'])} · `{node['id']}`", ""]
+    if meta.get("superseded_by"):
+        lines += [f"**Substituído por {', '.join(meta['superseded_by'])}: não vale mais.** "
+                  "Leia o que o substitui.", ""]
     if meta.get("source"):
-        lines.append(f"definido em `{meta['source']}`")
+        lines.append(f"{'arquivo' if node['kind'] == 'doc' else 'definido em'} `{meta['source']}`")
+    when = " · ".join(x for x in (meta.get("date"), meta.get("who")) if x)
+    if when:
+        lines.append(f"em {when}")
+    if meta.get("section"):
+        lines.append(f"seção: {meta['section']}")
+    if meta.get("partly_replaced_by"):
+        lines.append(f"superado em parte por {', '.join(meta['partly_replaced_by'])}")
     if meta.get("defined_in"):
         lines.append("definido em " + ", ".join(f"`{s}`" for s in meta["defined_in"]))
     if meta.get("summary"):
@@ -408,15 +512,21 @@ def render_node(ctx_graph: dict, root: Path, node_id: str) -> str | None:
         for response in meta["responses"]:
             lines.append(f"- `{response.get('code')}` {response.get('description') or ''}".rstrip())
 
-    for title, edges, other in (("usa", out.get(node["id"]) or [], "to"), ("usado por", into.get(node["id"]) or [], "from")):
+    if meta.get("sections"):
+        lines += ["", "## seções", ""] + [f"- {name}" for name in meta["sections"]]
+
+    docs = node["kind"] in ("doc", "label")
+    for title, edges, other in (("cita" if docs else "usa", out.get(node["id"]) or [], "to"),
+                                ("citado por" if docs else "usado por", into.get(node["id"]) or [], "from")):
         if edges:
             lines += ["", f"## {title}", ""]
             for edge in edges:
                 target = nodes.get(edge[other])
                 ops = f" ({'/'.join(edge.get('ops') or [])})" if edge.get("ops") else ""
                 evidence = f" — {edge['evidence'][0]}" if edge.get("evidence") else ""
-                lines.append(f"- {OP_WORD.get(edge.get('kind'), edge.get('kind'))} "
-                             f"{target['label'] if target else edge[other]}{ops}{evidence}")
+                # Between documents the relation is already in the parentheses.
+                verb = "" if docs else f"{OP_WORD.get(edge.get('kind'), edge.get('kind'))} "
+                lines.append(f"- {verb}{target['label'] if target else edge[other]}{ops}{evidence}")
     return "\n".join(lines) + "\n"
 
 

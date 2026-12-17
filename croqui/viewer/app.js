@@ -23,7 +23,7 @@
   "use strict";
 
   var SVG = "http://www.w3.org/2000/svg";
-  var COLS = ["entry", "route", "module", "service", "agent", "tool", "repo", "table", "external"];
+  var COLS = ["entry", "route", "module", "service", "agent", "tool", "repo", "table", "external", "doc", "label"];
   var SIZE = {
     group: [304, 52],
     route: [304, 46],
@@ -35,6 +35,8 @@
     repo: [208, 42],
     table: [196, 44],
     external: [168, 36],
+    doc: [232, 42],
+    label: [150, 36],
   };
   var COL_GAP = 122;
   var ROW_GAP = 13;
@@ -202,6 +204,12 @@
     // croqui never writes to them — so none of this enters a snapshot or a save.
     docs: { prd: [], uml: [] },
     tab: "map",
+    // The grafo tab's filter: kinds and groups switched off ("doc", "doc:planos"),
+    // dots coloured by kind or by group, and how many links out from the picked
+    // dot it shows (0: everything).
+    graphOff: {},
+    graphColor: "kind",
+    graphDepth: 0,
     // -1 on the PRD tab is the card gallery: with several PRDs, the tab opens on
     // all of them side by side rather than on whichever sorts first.
     picked: { prd: -1, uml: 0 },
@@ -870,12 +878,23 @@
   /* ------------------------------------------------------------------ colors */
 
   function nodeColor(node) {
+    if (state.graphMode && state.graphColor === "group") return groupColor(columnOf(node) + ":" + groupKey(node));
     if (node.kind === "group") return "var(--group)";
     if (node.kind === "route") {
       var m = (node.meta.method || "GET").toLowerCase();
       return "var(--" + (["get", "post", "patch", "put", "delete"].indexOf(m) >= 0 ? m : "external") + ")";
     }
     return "var(--" + node.kind + ")";
+  }
+
+  /** One hue per group (a folder, a label series), spread round the wheel. */
+  function groupColor(key) {
+    if (!state.groupKeys) {
+      var seen = {};
+      state.graph.nodes.forEach(function (n) { seen[n.kind + ":" + groupKey(n)] = true; });
+      state.groupKeys = Object.keys(seen).sort();
+    }
+    return "hsl(" + Math.round((state.groupKeys.indexOf(key) * 137.508) % 360) + ", 62%, 48%)";
   }
 
   // How an entry point is started, said in the box.
@@ -892,6 +911,11 @@
     if (m.files) parts.push(m.files + (m.files === 1 ? " arquivo" : " arquivos"));
     if (m.lines) parts.push(m.lines + " linhas");
     return parts.join(" · ");
+  }
+
+  /** Prose cut at the end, where a title loses the least. `truncate` keeps a path's tail. */
+  function clipEnd(text, maxChars) {
+    return text.length <= maxChars ? text : text.slice(0, Math.max(1, maxChars - 1)).trimEnd() + "…";
   }
 
   function columnOf(node) {
@@ -997,6 +1021,14 @@
       });
     });
 
+    if (state.graphMode) {
+      var shown = graphShown(nodes, edges);
+      nodes = nodes.filter(function (n) { return shown[n.id]; });
+      edges = edges.filter(function (e) { return shown[e.from] && shown[e.to]; });
+      index = {};
+      nodes.forEach(function (n) { index[n.id] = n; });
+    }
+
     state.vnodes = nodes;
     state.vindex = index;
     state.vout = {};
@@ -1008,6 +1040,32 @@
     state.vedges = edges;
   }
 
+  /**
+   * What the grafo shows: the kinds and groups not switched off and, with a
+   * proximity set, only what is at most that many links from the picked dot.
+   */
+  function graphShown(nodes, edges) {
+    var shown = {};
+    nodes.forEach(function (n) {
+      var kind = columnOf(n);
+      if (!state.graphOff[kind] && !state.graphOff[kind + ":" + groupKey(n)]) shown[n.id] = true;
+    });
+    var root = state.graphDepth ? state.selected : null;
+    if (!root || !shown[root]) return shown;
+    var near = {};
+    near[root] = true;
+    for (var d = 0; d < state.graphDepth; d++) {
+      var next = [];
+      edges.forEach(function (e) {
+        if (!shown[e.from] || !shown[e.to]) return;
+        if (near[e.from] && !near[e.to]) next.push(e.to);
+        if (near[e.to] && !near[e.from]) next.push(e.from);
+      });
+      next.forEach(function (id) { near[id] = true; });
+    }
+    return near;
+  }
+
   function byId(id) {
     return state.vindex[id] || state.rawIndex[id];
   }
@@ -1015,6 +1073,14 @@
   /** Everything reachable from a node, following edges both ways. */
   function chainOf(id) {
     var keep = new Set([id]);
+    // Documents cite each other in circles, so a document's whole chain is the whole
+    // repository. What it cites and what cites it is the neighbourhood worth isolating.
+    var start = byId(id);
+    if (start && (start.kind === "doc" || start.kind === "label")) {
+      (state.vout[id] || []).forEach(function (e) { keep.add(e.to); });
+      (state.vin[id] || []).forEach(function (e) { keep.add(e.from); });
+      return keep;
+    }
     function walk(cur, map, key) {
       (map[cur] || []).forEach(function (e) {
         var next = e[key];
@@ -1067,7 +1133,7 @@
       if (n.kind === "route" && !routePasses(n)) return false;
       return searchText(n).indexOf(q) >= 0;
     });
-    var order = { route: 0, service: 1, repo: 2, table: 3, external: 4 };
+    var order = { route: 0, service: 1, repo: 2, table: 3, external: 4, doc: 5, label: 6 };
     hits.sort(function (a, b) {
       var ba = state.boxes[a.id], bb = state.boxes[b.id];
       return (order[a.kind] - order[b.kind]) || ((ba ? ba.y : 0) - (bb ? bb.y : 0)) ||
@@ -1120,6 +1186,12 @@
   function computeLayout() {
     buildView();
     var nodes = visibleNodes();
+    if (state.graphMode) {
+      // The grafo is read, not arranged: no saved positions, frames or drawings of the map.
+      state.boxes = graphBoxes(nodes);
+      state.headers = [];
+      return;
+    }
     var visible = new Set(nodes.map(function (n) { return n.id; }));
     var buckets = {};
     COLS.forEach(function (k) { buckets[k] = []; });
@@ -1236,6 +1308,151 @@
     resolveAnchors(boxes);
     // After the anchors: an arrow may hold on to a drawing that just moved.
     resolveAllEnds();
+  }
+
+  /* ------------------------------------------------------------ graph layout */
+
+  /* A documentation map has no left-to-right to read: documents cite each other in
+   * every direction. So each document and label is a dot placed by its links (a
+   * force layout), and the dots of one folder, or one label series, start together
+   * so that folders read as clusters. Seeded, so a reload draws the same picture. */
+
+  /** A dot grows with how linked it is, as in a note graph. */
+  function dotRadius(node) {
+    var degree = (state.rawOut[node.id] || []).length + (state.rawIn[node.id] || []).length;
+    return Math.round(Math.min(22, (node.kind === "doc" ? 7 : 5) + Math.sqrt(degree) * 1.5));
+  }
+
+  function graphBoxes(nodes) {
+    // Cached by what is visible: hovering and selecting re-render, the layout stays.
+    var key = nodes.map(function (n) { return n.id; }).join("\n");
+    if (!state.graphCache || state.graphCache.key !== key) state.graphCache = { key: key, at: forceLayout(nodes) };
+    var boxes = {};
+    nodes.forEach(function (n) {
+      var c = state.graphCache.at[n.id], r = dotRadius(n);
+      boxes[n.id] = { x: Math.round(c.x - r), y: Math.round(c.y - r), w: r * 2, h: r * 2, node: n };
+    });
+    return boxes;
+  }
+
+  /**
+   * The model d3-force uses: links act as springs, softer on a dot with many links;
+   * every pair within reach pushes apart; each document leans toward its folder's
+   * spot (a label, more lightly, toward its series'); the motion cools to rest.
+   */
+  function forceLayout(nodes) {
+    var pts = [], at = {}, groups = {};
+    nodes.forEach(function (n) {
+      var key = n.kind + ":" + groupKey(n);
+      (groups[key] = groups[key] || []).push(n);
+    });
+    var names = Object.keys(groups).sort();
+    var ring = 26 * Math.sqrt(nodes.length);
+    names.forEach(function (name, gi) {
+      var angle = (gi / names.length) * Math.PI * 2;
+      var gx = Math.cos(angle) * ring, gy = Math.sin(angle) * ring;
+      groups[name].forEach(function (n) {
+        var rand = seeded(hashCode(n.id));
+        at[n.id] = pts.length;
+        pts.push({ x: gx + (rand() - 0.5) * 60, y: gy + (rand() - 0.5) * 60, vx: 0, vy: 0, gx: gx, gy: gy,
+          home: n.kind === "doc" ? 0.05 : 0.015, r: dotRadius(n), links: 0 });
+      });
+    });
+    var links = [];
+    state.vedges.forEach(function (e) {
+      if (e.manual || e.from === e.to || at[e.from] == null || at[e.to] == null) return;
+      links.push([at[e.from], at[e.to]]);
+      pts[at[e.from]].links++;
+      pts[at[e.to]].links++;
+    });
+    var count = pts.length, alpha = 1, cool = 1 - Math.pow(0.001, 1 / 300);
+    var LINK = 70, CHARGE = -100, REACH2 = 560 * 560;
+    var i, j, p, q, dx, dy, d2, w, f;
+    for (var tick = 0; tick < 300; tick++) {
+      for (i = 0; i < links.length; i++) {
+        p = pts[links[i][0]]; q = pts[links[i][1]];
+        dx = q.x + q.vx - p.x - p.vx; dy = q.y + q.vy - p.y - p.vy;
+        var len = Math.sqrt(dx * dx + dy * dy) || 1e-6;
+        w = (len - LINK) / len * alpha / Math.min(p.links, q.links);
+        var bias = p.links / (p.links + q.links);
+        q.vx -= dx * w * bias; q.vy -= dy * w * bias;
+        p.vx += dx * w * (1 - bias); p.vy += dy * w * (1 - bias);
+      }
+      for (i = 0; i < count; i++) {
+        p = pts[i];
+        for (j = i + 1; j < count; j++) {
+          q = pts[j];
+          dx = q.x - p.x; dy = q.y - p.y; d2 = dx * dx + dy * dy;
+          if (d2 > REACH2) continue;
+          w = CHARGE * alpha / Math.max(d2, 1);
+          p.vx += dx * w; p.vy += dy * w; q.vx -= dx * w; q.vy -= dy * w;
+        }
+      }
+      for (i = 0; i < count; i++) {
+        p = pts[i];
+        p.vx += (p.gx - p.x) * p.home * alpha; p.vy += (p.gy - p.y) * p.home * alpha;
+        p.vx *= 0.6; p.vy *= 0.6;
+        p.x += p.vx; p.y += p.vy;
+      }
+      alpha -= alpha * cool;
+    }
+    // Last, nothing sits on anything: overlapping dots are pushed just clear.
+    for (var pass = 0; pass < 6; pass++) {
+      for (i = 0; i < count; i++) {
+        for (j = i + 1; j < count; j++) {
+          p = pts[i]; q = pts[j];
+          dx = p.x - q.x; dy = p.y - q.y;
+          var d = Math.sqrt(dx * dx + dy * dy) || 0.01, room = p.r + q.r + 10;
+          if (d >= room) continue;
+          f = (room - d) / (2 * d);
+          p.x += dx * f; p.y += dy * f; q.x -= dx * f; q.y -= dy * f;
+        }
+      }
+    }
+    var out = {};
+    nodes.forEach(function (n) { out[n.id] = { x: pts[at[n.id]].x, y: pts[at[n.id]].y }; });
+    return out;
+  }
+
+  /** A document or a label as a dot, its name under it; a replaced label struck out. */
+  function drawDot(g, box, node, color) {
+    var r = box.w / 2, gone = !!node.meta.superseded;
+    g.appendChild(svgEl("circle", {
+      class: "fill", cx: r, cy: r, r: r, fill: color, "fill-opacity": gone ? 0.08 : 0.3,
+    }));
+    g.appendChild(svgEl("path", {
+      class: "ink", d: sketchCurve(ringPoints(r, r, r, r, 12, 0, false), hashCode(node.id), 0.6, true),
+      fill: "none", stroke: color, "stroke-width": node.id === state.selected ? 3 : 1.6,
+      "stroke-dasharray": gone ? "4 3" : null,
+    }));
+    var doc = node.kind === "doc";
+    // Far out only the hubs keep their names, as in a note graph; the rest come in closer.
+    var cap = svgEl("text", {
+      class: "cap" + (doc ? " title" : "") + (doc && r >= 12 ? "" : " minor"), x: r, y: r * 2 + 12, "text-anchor": "middle",
+      "font-size": doc ? 11 : 10, fill: doc ? "var(--ink)" : "var(--ink-soft)",
+    });
+    cap.textContent = clipEnd(node.label, 30);
+    if (gone) cap.setAttribute("text-decoration", "line-through");
+    g.appendChild(cap);
+  }
+
+  /** A slightly bent line between two dots, rim to rim, with a small head. */
+  function sketchSpoke(a, b, seed) {
+    var ax = a.x + a.w / 2, ay = a.y + a.h / 2, bx = b.x + b.w / 2, by = b.y + b.h / 2;
+    var dx = bx - ax, dy = by - ay, d = Math.sqrt(dx * dx + dy * dy) || 1, ux = dx / d, uy = dy / d;
+    var x1 = ax + ux * a.w / 2, y1 = ay + uy * a.h / 2, x2 = bx - ux * (b.w / 2 + 1), y2 = by - uy * (b.h / 2 + 1);
+    var bend = (seeded(seed)() - 0.5) * Math.min(24, d * 0.12);
+    var mx = (x1 + x2) / 2 - uy * bend, my = (y1 + y2) / 2 + ux * bend;
+    var hx = x2 - mx, hy = y2 - my, hl = Math.sqrt(hx * hx + hy * hy) || 1, h = 5;
+    hx /= hl; hy /= hl;
+    return "M" + x1 + "," + y1 + "Q" + mx + "," + my + " " + x2 + "," + y2 +
+      "M" + (x2 - hx * h - hy * h * 0.6) + "," + (y2 - hy * h + hx * h * 0.6) + "L" + x2 + "," + y2 +
+      "L" + (x2 - hx * h + hy * h * 0.6) + "," + (y2 - hy * h - hx * h * 0.6);
+  }
+
+  /** An edge between two boxes: an S-curve across columns, or a spoke between dots. */
+  function edgePath(a, b, seed) {
+    return state.graphMode ? sketchSpoke(a, b, seed) : sketchEdge(a.x + a.w, a.y + a.h / 2, b.x, b.y + b.h / 2, seed);
   }
 
   /** The endpoints of each open group on the map, by group key. */
@@ -1414,6 +1631,8 @@
     ["repo", "repositórios", "var(--repo)"],
     ["table", "tabelas", "var(--table)"],
     ["external", "externos", "var(--external)"],
+    ["doc", "documentos", "var(--doc)"],
+    ["label", "rótulos", "var(--label)"],
   ];
 
   function renderLegend() {
@@ -1555,6 +1774,7 @@
     // and the legend in the corner is the key — name, colour and how many.
     state.chromeEls = { groups: {}, frames: {} };
     renderLegend();
+    if (state.graphMode) renderGraphFilters();
     // An open group is its collapsed box opened up: the same fill, now framing
     // the endpoints. Grab the frame and the whole group comes along.
     state.headers.forEach(function (h) {
@@ -1587,15 +1807,15 @@
     state.vedges.forEach(function (e) {
       var a = state.boxes[e.from], b = state.boxes[e.to];
       if (!a || !b) return;
-      if (e.manual) { renderLink(e, gEdges); return; }
-      var write = e.kind === "write";
+      if (e.manual) { if (!state.graphMode) renderLink(e, gEdges); return; }
+      var write = e.kind === "write" || e.kind === "substitui";
       var path = svgEl("path", {
         class: "edge",
-        d: sketchEdge(a.x + a.w, a.y + a.h / 2, b.x, b.y + b.h / 2, hashCode(e.from + e.to)),
+        d: edgePath(a, b, hashCode(e.from + e.to)),
         stroke: nodeColor(byId(e.from)),
         "stroke-width": write ? 1.9 : 1.25,
         "stroke-dasharray": e.confidence !== "static" ? "5 4" : null,
-        opacity: write ? 0.72 : 0.5,
+        opacity: state.graphMode ? (write ? 0.6 : 0.2) : (write ? 0.72 : 0.5),
       });
       gEdges.appendChild(path);
       state.edgeEls.push({ edge: e, path: path, el: path });
@@ -1607,6 +1827,12 @@
       var node = box.node;
       var color = nodeColor(node);
       var g = svgEl("g", { class: "node", "data-id": id, transform: "translate(" + box.x + "," + box.y + ")" });
+      if (state.graphMode) {
+        drawDot(g, box, node, color);
+        gNodes.appendChild(g);
+        state.nodeEls[id] = g;
+        return;
+      }
 
       g.appendChild(svgEl("rect", {
         class: "fill", x: 0, y: 0, width: box.w, height: box.h, rx: 4,
@@ -1697,7 +1923,8 @@
     });
 
     state.shapeEls = {};
-    shapes().forEach(function (s) {
+    // Drawings sit where the map's boxes are; on the grafo they would float anywhere.
+    if (!state.graphMode) shapes().forEach(function (s) {
       renderShape(s, s.front ? gFront : gBack);
     });
 
@@ -2415,7 +2642,9 @@
     // The pointer wins while it is over a node; the selected node holds the realce
     // when it is not. Without the second half the highlight dies the moment you
     // move the cursor to read the panel about the very chain you are highlighting.
-    var lit = state.hoverHighlight ? (state.hover || state.selected) : null;
+    // In a graph the picked dot is lost among the others unless its neighbours light up.
+    var lit = state.hoverHighlight ? (state.hover || state.selected)
+      : (state.graphMode && !state.graphDepth ? state.selected : null);
     if (lit && (state.vout[lit] || state.vin[lit] || state.nodeEls[lit])) {
       focusIds = new Set([lit]);
       (state.vout[lit] || []).forEach(function (e) { focusIds.add(e.to); });
@@ -2443,6 +2672,8 @@
       item.el.classList.toggle("dimmed", dim);
       item.path.classList.toggle("hot", hot);
     });
+    // A lit graph names the dots that stay lit, however far out.
+    el.canvas.classList.toggle("lit", !!focusIds);
   }
 
   /* ------------------------------------------------------------------- panel */
@@ -2653,6 +2884,9 @@
     if (m.source) html += '<div class="sub">' + esc(m.source) + "</div>";
     if (m.summary) html += '<p class="desc">' + esc(m.summary) + "</p>";
     if (m.deprecated) html += '<div class="warn"><b>deprecated</b> — evite novos usos.</div>';
+    if (m.superseded) {
+      html += '<div class="warn"><b>substituída</b> — vale ' + esc((m.superseded_by || []).join(", ")) + ".</div>";
+    }
 
     if (m.unresolved) {
       html += '<div class="warn"><b>não resolvido estaticamente</b><br>' + esc(m.hint || "") +
@@ -2673,6 +2907,10 @@
     if (m.internal) rows.push(["visibilidade", "interna"]);
     if (m.defined_in) rows.push(["DDL/model", m.defined_in.join("<br>")]);
     if (m.methods && m.methods.length) rows.push(["métodos", m.methods.join(", ")]);
+    if (m.date) rows.push(["data", m.date + (m.who ? " · " + m.who : "")]);
+    if (m.section) rows.push(["seção", m.section]);
+    if (m.partly_replaced_by) rows.push(["superada em parte por", m.partly_replaced_by.join(", ")]);
+    if (node.kind === "doc" && m.lines) rows.push(["linhas", String(m.lines)]);
     if (rows.length) {
       html += "<dl>" + rows.map(function (r) {
         return "<dt>" + esc(r[0]) + "</dt><dd>" + (r[0] === "DDL/model" ? r[1] : esc(r[1])) + "</dd>";
@@ -2729,9 +2967,15 @@
       }).join("") + "</ul>";
     }
 
+    if (m.sections && m.sections.length) {
+      html += "<h3>seções</h3><ul>" + m.sections.map(function (name) { return "<li>" + esc(name) + "</li>"; }).join("") + "</ul>";
+    }
+
+    // A document or a label does not "use" anything: it cites, and is cited.
+    var docs = node.kind === "doc" || node.kind === "label";
     var out = (state.vout[id] || []).concat(state.rawOut[id] && !state.vout[id] ? state.rawOut[id] : []);
     if (out.length) {
-      html += "<h3>usa</h3><ul>" + out.map(function (e) {
+      html += "<h3>" + (docs ? "cita" : "usa") + "</h3><ul>" + out.map(function (e) {
         var t = byId(e.to);
         return "<li>" + tagList(e.ops) + '<button class="jump" data-detail="' + esc(e.to) + '">' +
           esc(t ? t.label : e.to) + "</button>" +
@@ -2740,14 +2984,17 @@
     }
     var inc = state.vin[id] || state.rawIn[id] || [];
     if (inc.length) {
-      html += "<h3>usado por</h3><ul>" + inc.map(function (e) {
+      html += "<h3>" + (docs ? "citado por" : "usado por") + "</h3><ul>" + inc.map(function (e) {
         var f = byId(e.from);
-        return '<li><button class="jump" data-detail="' + esc(e.from) + '">' + esc(f ? f.label : e.from) + "</button></li>";
+        // Between documents the relation is the point: cited, linked, or replaced.
+        return "<li>" + (docs ? tagList(e.ops) : "") + '<button class="jump" data-detail="' + esc(e.from) + '">' +
+          esc(f ? f.label : e.from) + "</button></li>";
       }).join("") + "</ul>";
     }
 
     html += "<h3>ações</h3><ul>";
-    html += '<li><button class="jump" data-focus="' + esc(id) + '">isolar esta cadeia</button></li>';
+    html += '<li><button class="jump" data-focus="' + esc(id) + '">' +
+      (docs ? "isolar o que cita e quem o cita" : "isolar esta cadeia") + "</button></li>";
     html += '<li><button class="jump" data-hide="' + esc(id) + '">ocultar do mapa</button></li></ul>';
 
     el.panelBody.innerHTML = html;
@@ -2755,13 +3002,23 @@
     el.panelBody.scrollTop = 0;
     setHash(id);
     applyEmphasis();
+    regraph();
+  }
+
+  /** With a proximity set, the grafo is the picked dot's neighbourhood: redraw it. */
+  function regraph() {
+    if (!state.graphMode || !state.graphDepth || state.tab !== "map") return;
+    render();
+    fitToView();
   }
 
   function closePanel() {
+    var was = state.selected;
     el.panel.classList.remove("open");
     state.selected = null;
     setHash(null);
     applyEmphasis();
+    if (was) regraph();
   }
 
   /** Deep link, so a specific endpoint can be shared as a URL. */
@@ -2797,6 +3054,8 @@
       "translate(" + state.view.x + "," + state.view.y + ") scale(" + state.view.k + ")"
     );
     paintPaper();
+    // Far out, a graph names only its most linked documents; the rest come in closer.
+    el.canvas.classList.toggle("far", state.graphMode && state.view.k < 0.85);
     if (el.zoomVal) el.zoomVal.textContent = Math.round(state.view.k * 100) + "%";
     // Handles are drawn in scene units but must stay one size on screen.
     renderOverlay();
@@ -2846,7 +3105,7 @@
       // A group's heading sits above its box.
       return { x: b.x, y: b.y - 52, w: b.w, h: b.h + 52 };
     });
-    shapes().forEach(function (s) { list.push(shapeBox(s)); });
+    if (!state.graphMode) shapes().forEach(function (s) { list.push(shapeBox(s)); });
     return list;
   }
 
@@ -2886,7 +3145,8 @@
     var vh = el.canvas.clientHeight - 74;
     var raw = Math.min(vw / (maxX - minX + pad * 2), vh / (maxY - minY + pad * 2));
     // Never shrink past readability — pan instead of squinting.
-    var k = Math.min(1.15, Math.max(0.4, raw));
+    // A note graph is read whole first, so it may zoom out further than the columns.
+    var k = Math.min(1.15, Math.max(state.graphMode ? 0.12 : 0.4, raw));
     return {
       k: k,
       x: rail + Math.max(pad, (vw - (maxX - minX) * k) / 2) - minX * k,
@@ -3266,6 +3526,7 @@
         methods: Array.from(state.methods).sort(),
         internal: !!state.showInternal,
         hover: !!state.hoverHighlight,
+        graph: !!state.graphMode,
       },
     };
   }
@@ -3285,6 +3546,7 @@
     state.methods = new Set(Array.isArray(f.methods) ? f.methods : []);
     state.showInternal = !!f.internal;
     state.hoverHighlight = !!f.hover;
+    if (typeof f.graph === "boolean") state.graphMode = f.graph;
     var c = view.camera;
     if (!c || typeof c.x !== "number" || typeof c.y !== "number" || typeof c.k !== "number") return false;
     state.view = { x: c.x, y: c.y, k: Math.min(3, Math.max(0.12, c.k)) };
@@ -3381,6 +3643,7 @@
     Object.keys(state.layout.positions).forEach(function (id) {
       out[id] = state.layout.positions[id];
     });
+    if (state.graphMode) return out;
     Object.keys(state.boxes).forEach(function (id) {
       out[id] = { x: Math.round(state.boxes[id].x), y: Math.round(state.boxes[id].y) };
     });
@@ -3498,6 +3761,18 @@
       if (state.spaceDown || ev.button === 1 || state.tool === "hand") {
         ev.preventDefault();
         drag = { kind: "pan", sx: ev.clientX, sy: ev.clientY, ox: state.view.x, oy: state.view.y, moved: false };
+        el.canvas.classList.add("panning");
+        return;
+      }
+
+      // On the grafo a dot is read, never moved: a press pans the paper, and a
+      // press that does not move opens the dot under it.
+      if (state.graphMode) {
+        var dot = ev.target.closest ? ev.target.closest(".node") : null;
+        drag = {
+          kind: "pan", sx: ev.clientX, sy: ev.clientY, ox: state.view.x, oy: state.view.y, moved: false,
+          dot: dot && dot.getAttribute("data-id"),
+        };
         el.canvas.classList.add("panning");
         return;
       }
@@ -3787,6 +4062,12 @@
         // A collapsed group's primary affordance is expanding it.
         if (node && node.kind === "group") toggleGroup(node.label);
         else openPanel(done.id);
+      }
+      if (done.kind === "pan" && !done.moved && done.dot) {
+        var dotNode = byId(done.dot);
+        if (dotNode && dotNode.kind === "group") toggleGroup(dotNode.label);
+        else openPanel(done.dot);
+        return;
       }
       if (done.kind === "pan" && !done.moved) {
         clearMarks();
@@ -5382,7 +5663,7 @@
         positionLinkLabel(item.link, geo);
         return;
       }
-      item.path.setAttribute("d", sketchEdge(a.x + a.w, a.y + a.h / 2, b.x, b.y + b.h / 2, hashCode(e.from + e.to)));
+      item.path.setAttribute("d", edgePath(a, b, hashCode(e.from + e.to)));
     });
   }
 
@@ -5502,7 +5783,24 @@
 
     on(el.tabs, "click", function (ev) {
       var b = ev.target.closest ? ev.target.closest("[data-tab]") : null;
-      if (b) setTab(b.getAttribute("data-tab"));
+      if (!b) return;
+      var key = b.getAttribute("data-tab");
+      setTab(key === "graph" ? "map" : key);
+      if (key === "map" || key === "graph") setGraphMode(key === "graph");
+    });
+    on(document.getElementById("graph-filters"), "click", function (ev) {
+      var b = ev.target.closest ? ev.target.closest("button") : null;
+      if (!b) return;
+      var off = b.getAttribute("data-off"), color = b.getAttribute("data-color"), depth = b.getAttribute("data-depth");
+      if (off) state.graphOff[off] = !state.graphOff[off];
+      else if (color) state.graphColor = color;
+      else if (depth) state.graphDepth = +depth;
+      else return;
+      if (depth && +depth && !state.selected) toast("escolha um ponto: o grafo mostra o que está a até " + depth + (depth === "1" ? " ligação" : " ligações") + " dele");
+      syncGraphChrome();
+      render();
+      // A new colour keeps the camera; a new set of dots is framed again.
+      if (!color) fitToView();
     });
     on(el.docList, "click", function (ev) {
       var b = ev.target.closest ? ev.target.closest("[data-doc]") : null;
@@ -5607,7 +5905,7 @@
         return;
       }
       // Off the map there is nowhere for a drawing to land.
-      if (state.tab !== "map") return;
+      if (state.tab !== "map" || state.graphMode) return;
       ev.preventDefault();
 
       if (copy) {
@@ -5658,7 +5956,7 @@
         return;
       }
       if (!typing && mod && ev.key.toLowerCase() === "a") {
-        if (state.tab === "map") { ev.preventDefault(); markEverything(); return; }
+        if (state.tab === "map" && !state.graphMode) { ev.preventDefault(); markEverything(); return; }
         if (state.stage && state.stage.__selectAll) { ev.preventDefault(); state.stage.__selectAll(); return; }
       }
 
@@ -5726,10 +6024,13 @@
         else if (state.stage && (ev.key === "-" || ev.key === "_")) zoomStage(1.25);
         return;
       }
-      if (ev.key === "9") { pickImage(); return; }
-      if (ev.key.toLowerCase() === "q") { setLock(!state.lock); return; }
-      var tool = TOOL_KEYS[ev.key.toLowerCase()];
-      if (tool) { setTool(tool); return; }
+      // The grafo has no drawing tools: its keys only move the camera.
+      if (!state.graphMode) {
+        if (ev.key === "9") { pickImage(); return; }
+        if (ev.key.toLowerCase() === "q") { setLock(!state.lock); return; }
+        var tool = TOOL_KEYS[ev.key.toLowerCase()];
+        if (tool) { setTool(tool); return; }
+      }
       if (ev.key === "f") fitToView();
       else if (ev.key === "+" || ev.key === "=") zoomBy(1.2);
       else if (ev.key === "-" || ev.key === "_") zoomBy(1 / 1.2);
@@ -6067,7 +6368,7 @@
   // prose onto a stage of its own: the data model the PRD *asks for*, next to the
   // one `modeling` reads from the code.
   var DOC_SECTIONS = ["prd", "prd_model", "uml", "modeling"];
-  var TAB_NAMES = { map: "mapa", prd: "PRD", prd_model: "modelagem PRD", uml: "UML", modeling: "modelagem" };
+  var TAB_NAMES = { map: "mapa", graph: "grafo", prd: "PRD", prd_model: "modelagem PRD", uml: "UML", modeling: "modelagem" };
   var MODELING_GROUPS = { der: "modelo de dados", pipeline: "pipelines" };
 
   function docSections() {
@@ -6082,15 +6383,18 @@
   /** Build the tab strip: only tabs that have something behind them. */
   function syncTabs() {
     if (!el.tabs) return;
-    var wanted = ["map"].concat(docSections());
+    // `graph` is not a tab of its own: the map's other drawing, on the same canvas.
+    var wanted = ["map"].concat(state.graph.nodes.length ? ["graph"] : [], docSections());
     el.tabs.textContent = "";
     wanted.forEach(function (key) {
       var b = document.createElement("button");
       b.className = "chip tab";
       b.setAttribute("data-tab", key);
       b.setAttribute("role", "tab");
-      b.setAttribute("aria-selected", String(state.tab === key));
-      var n = key === "map" ? 0 : state.docs[key].length;
+      var canvas = key === "map" || key === "graph";
+      b.setAttribute("aria-selected", String(canvas
+        ? state.tab === "map" && state.graphMode === (key === "graph") : state.tab === key));
+      var n = canvas ? 0 : state.docs[key].length;
       b.textContent = TAB_NAMES[key] || key.toUpperCase();
       if (n > 1) {
         var tally = document.createElement("small");
@@ -6147,6 +6451,85 @@
     fitHeader();
     if (tab === "prd" && state.picked.prd < 0) openGallery();
     else if (tab !== "map") openDoc(tab, state.picked[tab] || 0);
+  }
+
+  /** Switch the canvas between the map's columns and the grafo's dots: the same nodes. */
+  function setGraphMode(on) {
+    if (state.graphMode === on) return;
+    state.graphMode = on;
+    // A selection or a gang made on one drawing means nothing on the other.
+    if (state.sel) pick(null, null);
+    clearMarks();
+    setTool("select");
+    syncGraphChrome();
+    syncTabs();
+    render();
+    fitToView();
+    rememberView();
+  }
+
+  function syncGraphChrome() {
+    el.canvas.classList.toggle("graph", state.graphMode);
+    document.body.classList.toggle("graph-view", state.graphMode);
+    document.body.classList.toggle("by-group", state.graphMode && state.graphColor === "group");
+    var filters = document.getElementById("filters");
+    if (filters) filters.classList.toggle("graph", state.graphMode);
+  }
+
+  var GROUP_TITLE = { doc: "pastas", label: "séries de rótulos" };
+
+  /**
+   * The grafo's filter chips: each kind and each of its groups, with how many and
+   * the colour its dots wear. A pressed chip is a part that shows; press to hide.
+   */
+  function renderGraphFilters() {
+    var kindsEl = document.getElementById("graph-kinds"), groupsEl = document.getElementById("graph-groups");
+    if (!kindsEl || !groupsEl) return;
+    var count = {}, groups = {};
+    state.graph.nodes.forEach(function (n) {
+      var key = n.kind + ":" + groupKey(n);
+      count[n.kind] = (count[n.kind] || 0) + 1;
+      groups[n.kind] = groups[n.kind] || {};
+      groups[n.kind][key] = (groups[n.kind][key] || 0) + 1;
+    });
+    function chip(off, text, n, color) {
+      var b = document.createElement("button");
+      b.className = "chip";
+      b.setAttribute("data-off", off);
+      b.setAttribute("aria-pressed", String(!state.graphOff[off]));
+      b.style.setProperty("--chip-color", color);
+      b.textContent = text + " ";
+      var tally = document.createElement("small");
+      tally.textContent = n;
+      b.appendChild(tally);
+      return b;
+    }
+    kindsEl.textContent = "";
+    groupsEl.textContent = "";
+    LEGEND.forEach(function (row) {
+      var kind = row[0];
+      if (!count[kind]) return;
+      kindsEl.appendChild(chip(kind, row[1], count[kind], row[2]));
+      var keys = Object.keys(groups[kind]).sort();
+      if (keys.length < 2 || state.graphOff[kind]) return;
+      var title = document.createElement("div");
+      title.className = "pop-title";
+      title.textContent = GROUP_TITLE[kind] || row[1];
+      var chips = document.createElement("div");
+      chips.className = "chips";
+      keys.forEach(function (key) {
+        chips.appendChild(chip(key, key.slice(kind.length + 1), groups[kind][key],
+          state.graphColor === "group" ? groupColor(key) : row[2]));
+      });
+      groupsEl.appendChild(title);
+      groupsEl.appendChild(chips);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("#graph-color [data-color]"), function (b) {
+      press(b, b.getAttribute("data-color") === state.graphColor);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("#graph-depth [data-depth]"), function (b) {
+      press(b, +b.getAttribute("data-depth") === state.graphDepth);
+    });
   }
 
   /** The list of documents down the left of a reading tab. */
@@ -7155,6 +7538,11 @@
       (state.rawOut[e.from] = state.rawOut[e.from] || []).push(e);
       (state.rawIn[e.to] = state.rawIn[e.to] || []).push(e);
     });
+    // A map of documents and labels only (`croqui scan` of a docs repository) opens
+    // on the grafo tab; every other map on its columns. A saved view may say otherwise.
+    state.graphMode = graph.nodes.length > 0 && graph.nodes.every(function (n) {
+      return n.kind === "doc" || n.kind === "label";
+    });
 
     el.canvas = document.getElementById("canvas");
     el.scene = document.getElementById("scene");
@@ -7236,6 +7624,7 @@
     state.savedView = JSON.stringify(currentView());
     var local = storedView();
     if (local) camera = adoptView(local) || camera;
+    syncGraphChrome();
 
     if (!canSave) {
       if (el.save) el.save.hidden = true;

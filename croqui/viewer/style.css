@@ -33,6 +33,8 @@
   --external: #6c757d;
   --entry: #e64980;
   --module: #4263eb;
+  --doc: #1c7ed6;
+  --label: #e8590c;
 
   /* croqui's own colour: the light purple of the sphere in the logo. Selection,
      the active tool and the primary action all speak in it. */
@@ -71,6 +73,8 @@
     --external: #adb5bd;
     --entry: #f783ac;
     --module: #748ffc;
+    --doc: #74c0fc;
+    --label: #ffa94d;
     --accent: #a996ff;
   }
 }
@@ -98,6 +102,8 @@
   --external: #adb5bd;
   --entry: #f783ac;
   --module: #748ffc;
+  --doc: #74c0fc;
+  --label: #ffa94d;
   --accent: #a996ff;
 }
 
@@ -693,6 +699,18 @@ body.tools-low #lost { bottom: 116px; }
 .dimmed { opacity: 0.22; }
 .edge { fill: none; stroke-linecap: round; }
 .edge.hot { stroke-width: 2.4; }
+#canvas.graph .edge.hot { opacity: 0.9; }
+/* A dot's name stays readable over the lines that cross it. */
+.node .cap { paint-order: stroke; stroke: var(--paper); stroke-width: 3px; stroke-linejoin: round; }
+#canvas.far .node .cap.minor { display: none; }
+#canvas.far.lit .node:not(.dimmed) .cap.minor { display: inline; }
+/* The grafo tab is read, not drawn on: no drawing tools, and a filter of its own
+ * in place of the map's. Coloured by folder, the filter's chips are the key. */
+body.graph-view #tools { display: none; }
+#filters.graph > :not(#graph-filters), #filters:not(.graph) > #graph-filters { display: none; }
+#graph-filters { max-width: 400px; }
+#graph-groups { max-height: 42vh; overflow-y: auto; }
+body.graph-view.by-group #legend { display: none; }
 /* An open group: its collapsed box, opened up into a frame around the endpoints. */
 .gframe { cursor: grab; }
 .gframe .fill { pointer-events: all; }
@@ -824,6 +842,10 @@ body.tools-low #lost { bottom: 116px; }
 .tag.INSERT { background: var(--post); }
 .tag.UPDATE { background: var(--patch); }
 .tag.DELETE { background: var(--delete); }
+.tag.substitui { background: var(--delete); }
+.tag.parcial { background: var(--patch); }
+.tag.cita { background: var(--label); }
+.tag.link, .tag.menciona { background: var(--doc); }
 
 /* Column flags. Quieter than the SQL op tags on purpose: in a 30-row table a
    column of solid colour is a wall, and the one that matters is the key. */

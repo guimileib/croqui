@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .adapters import ADAPTERS, FALLBACK_STACK, detect_stacks
+from .adapters import ADAPTERS, DOCS_STACK, FALLBACK_STACK, detect_stacks
 from .docs import collect_docs, summarize
 from .model import Graph, load_graph
 from .scaffold import PRD_FILE
@@ -57,6 +57,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     stacks = [s.strip() for s in args.stack.split(",") if s.strip()] if args.stack else detect_stacks(root)
     fallback = False
+    if not stacks and not args.stack and ADAPTERS[DOCS_STACK].detect(root):
+        # Mostly markdown: map the documents and the labels they cite, not the scripts.
+        stacks = [DOCS_STACK]
     if not stacks and not args.stack and ADAPTERS[FALLBACK_STACK].detect(root):
         # Not an API (a CLI, a library, a worker…): map the code's own structure instead.
         stacks, fallback = [FALLBACK_STACK], True
@@ -78,7 +81,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
         hook = getattr(ADAPTERS[name], "register_tables", None)
         if hook:
             hook(root, registry)
-    _say(f"  {GREEN}✓{RESET} {len(registry)} database objects in ground truth {DIM}(DDL + ORM models){RESET}")
+    if DOCS_STACK not in stacks:
+        _say(f"  {GREEN}✓{RESET} {len(registry)} database objects in ground truth {DIM}(DDL + ORM models){RESET}")
 
     graph = Graph({"name": root.name, "stack": stack, "root": str(root), "croqui_version": __version__})
     scanners = []
@@ -90,7 +94,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     # Detection reads text, so a project that merely *mentions* Flask — a linter, a
     # code generator, croqui itself — is detected as an API and comes out empty.
     # No routes at all is the tell: map the structure rather than write a blank map.
-    if not args.stack and FALLBACK_STACK not in stacks and not graph.counts().get("route"):
+    if not args.stack and not {FALLBACK_STACK, DOCS_STACK} & set(stacks) and not graph.counts().get("route"):
         scanner = ADAPTERS[FALLBACK_STACK](root, graph, registry, openapi=args.openapi)
         scanner.scan()
         if graph.counts().get("module"):
@@ -108,7 +112,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
     dropped = graph.drop_isolated_nodes()
 
     counts = graph.counts()
-    if counts.get("entry") or counts.get("module"):
+    if counts.get("doc"):
+        _say(f"  {GREEN}✓{RESET} {counts['doc']} documentos · {counts.get('label', 0)} rótulos · {len(graph.edges)} arestas")
+    elif counts.get("entry") or counts.get("module"):
         # A code map has no use for "0 routes · 0 services"; say only what is there.
         parts = [
             f"{counts[kind]} {word}"
@@ -138,7 +144,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
     for warning in [w for sc in scanners for w in getattr(sc, "warnings", [])][:5]:
         _say(f"  {DIM}· {warning}{RESET}")
 
-    if not getattr(args, "no_modeling", False):
+    docs_repo = DOCS_STACK in stacks
+    if not getattr(args, "no_modeling", False) and not docs_repo:
         from .modeling import add_agents, build_modeling, summary
 
         graph.modeling = build_modeling(root, registry)
@@ -162,7 +169,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
     graph.write(target)
     _say(f"  {GREEN}✓{RESET} wrote {target.relative_to(root)}")
 
-    _report_docs(root, current, seed=not args.no_docs)
+    # A documentation repository gets no prd/ and uml/ of its own: it is the documentation.
+    _report_docs(root, current, seed=not args.no_docs and not docs_repo)
 
     report = _report_layout(out / LAYOUT_FILE, previous, current, migrate=not args.no_migrate)
     # Hold the older baseline whenever a migration is still owed — reported but not
